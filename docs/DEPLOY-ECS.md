@@ -30,11 +30,7 @@
    - 登录 [微信公众平台](https://mp.weixin.qq.com)（小程序账号）
    - 「开发管理 → 开发设置 → AppSecret」→ 生成（需管理员扫码）
    - **只显示一次**，保存好后填入 ECS 上 `backend/.env` 的 `WX_SECRET`
-4. **确认 backend/.env 内容**（本项目已配置好大部分，需核对）：
-   - `WX_APPID=wx8dcf123fb338fc61`（已填）
-   - `WX_SECRET=` ← 填上一步生成的 AppSecret
-   - `LLM_API_KEY`（已填，已验证可用）
-   - `SEARCH_ENABLED=false`（已关闭，国内 ECS 无法访问 DuckDuckGo）
+4. **在 ECS 上安全配置 `backend/.env`**：已有部署保留现有配置；新部署按第 3 步在服务器上创建。不要把本机 `.env`、密钥或备份放进代码包。
 
 ---
 
@@ -74,25 +70,28 @@ docker compose version
 
 ## 第 2 步：上传代码到 ECS
 
-在**你自己的 Mac 终端**执行（把 `ECS公网IP` 换成实际 IP）：
+在本机进入 Git 仓库根目录。只打包已审查并批准部署的提交中的 `backend/`；不要直接打包工作目录。
 
 ```sh
-cd ~/Downloads/Code
-tar czf classin-ka-agent.tar.gz \
-  --exclude 'classin-ka-agent/backend/.venv' \
-  --exclude 'classin-ka-agent/backend/__pycache__' \
-  --exclude 'classin-ka-agent/data' \
-  classin-ka-agent
-scp classin-ka-agent.tar.gz root@ECS公网IP:/opt/
+release_commit='替换为已批准部署的完整 Git commit SHA'
+git archive --format=tar.gz --prefix=classin-ka-agent/ \
+  --output=../classin-ka-agent.tar.gz "$release_commit" -- backend && \
+  tar -tzf ../classin-ka-agent.tar.gz
 ```
 
-> 说明：排除 `.venv`（Mac 的虚拟环境 Linux 用不了）和本地 `data/`（开发期测试数据不带过去，服务器上会全新创建）。
-
-回到 **ECS** 上解包：
+只有上述命令成功、且已核对包内成员名之后才上传。确认存在 `classin-ka-agent/backend/deploy/docker-compose.yml`，没有 `.env`、配置备份、私钥、`.git` 或数据文件。`git archive` 不包含未跟踪文件，但不能排除已提交的敏感文件；发现异常不要上传。
 
 ```sh
-cd /opt && tar xzf classin-ka-agent.tar.gz && ls classin-ka-agent
+scp ../classin-ka-agent.tar.gz root@ECS公网IP:/opt/
 ```
+
+首次部署时，在 ECS 解包到不存在的项目目录：
+
+```sh
+cd /opt && test ! -e classin-ka-agent && tar -xzf classin-ka-agent.tar.gz
+```
+
+升级现有部署时不要解包覆盖正在使用的目录。先解到单独的空目录核对，按[安全迁移清单](SECURITY-MIGRATION.md)安排切换，保留服务器原有 `backend/.env` 和 `data/`。构建时以干净的已审查代码为基础；`backend/` 是 Docker 构建上下文，不要在其中保存 `.env` 的备份、其他密钥或客户数据。
 
 ---
 
@@ -102,7 +101,8 @@ cd /opt && tar xzf classin-ka-agent.tar.gz && ls classin-ka-agent
 
 ```sh
 cd /opt/classin-ka-agent/backend
-vi .env  # 仅在服务器本地编辑，不要将密钥输出到聊天或日志
+umask 077
+touch .env && chmod 600 .env && vi .env  # 保留现有内容，仅在服务器本地编辑
 ```
 
 逐项确认：
@@ -242,7 +242,7 @@ cd /opt/classin-ka-agent/backend/deploy
 ```
 
 ```sh
-# 代码更新：本机重新打包上传覆盖后，重建容器即可
+# 代码更新：按第 2 步核对代码包、保留配置与数据，并按迁移清单切换后重建
 docker compose up -d --build
 ```
 
