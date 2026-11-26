@@ -25,16 +25,12 @@
 2. **购买域名并 ICP 备案**（微信正式版的硬性要求，周期约 1–2 周）：
    - 阿里云「域名注册」购买一个域名（.top/.cn 均可，几十元/年）
    - 完成实名认证后，在阿里云「ICP 备案」提交备案申请
-   - 备案期间可以先用第 5 步的「临时联调方案」测试，两不耽误
+   - 备案期间仅做本机健康检查，不通过公网 HTTP 传输登录信息或客户数据
 3. **生成小程序 AppSecret**：
    - 登录 [微信公众平台](https://mp.weixin.qq.com)（小程序账号）
    - 「开发管理 → 开发设置 → AppSecret」→ 生成（需管理员扫码）
    - **只显示一次**，保存好后填入 ECS 上 `backend/.env` 的 `WX_SECRET`
-4. **确认 backend/.env 内容**（本项目已配置好大部分，需核对）：
-   - `WX_APPID=wx8dcf123fb338fc61`（已填）
-   - `WX_SECRET=` ← 填上一步生成的 AppSecret
-   - `LLM_API_KEY`（已填，已验证可用）
-   - `SEARCH_ENABLED=false`（已关闭，国内 ECS 无法访问 DuckDuckGo）
+4. **在 ECS 上安全配置 `backend/.env`**：已有部署保留现有配置；新部署按第 3 步在服务器上创建。不要把本机 `.env`、密钥或备份放进代码包。
 
 ---
 
@@ -74,25 +70,28 @@ docker compose version
 
 ## 第 2 步：上传代码到 ECS
 
-在**你自己的 Mac 终端**执行（把 `ECS公网IP` 换成实际 IP）：
+在本机进入 Git 仓库根目录。只打包已审查并批准部署的提交中的 `backend/`；不要直接打包工作目录。
 
 ```sh
-cd ~/Downloads/Code
-tar czf classin-ka-agent.tar.gz \
-  --exclude 'classin-ka-agent/backend/.venv' \
-  --exclude 'classin-ka-agent/backend/__pycache__' \
-  --exclude 'classin-ka-agent/data' \
-  classin-ka-agent
-scp classin-ka-agent.tar.gz root@ECS公网IP:/opt/
+release_commit='替换为已批准部署的完整 Git commit SHA'
+git archive --format=tar.gz --prefix=classin-ka-agent/ \
+  --output=../classin-ka-agent.tar.gz "$release_commit" -- backend && \
+  tar -tzf ../classin-ka-agent.tar.gz
 ```
 
-> 说明：排除 `.venv`（Mac 的虚拟环境 Linux 用不了）和本地 `data/`（开发期测试数据不带过去，服务器上会全新创建）。
-
-回到 **ECS** 上解包：
+只有上述命令成功、且已核对包内成员名之后才上传。确认存在 `classin-ka-agent/backend/deploy/docker-compose.yml`，没有 `.env`、配置备份、私钥、`.git` 或数据文件。`git archive` 不包含未跟踪文件，但不能排除已提交的敏感文件；发现异常不要上传。
 
 ```sh
-cd /opt && tar xzf classin-ka-agent.tar.gz && ls classin-ka-agent
+scp ../classin-ka-agent.tar.gz root@ECS公网IP:/opt/
 ```
+
+首次部署时，在 ECS 解包到不存在的项目目录：
+
+```sh
+cd /opt && test ! -e classin-ka-agent && tar -xzf classin-ka-agent.tar.gz
+```
+
+升级现有部署时不要解包覆盖正在使用的目录。先解到单独的空目录核对，按[安全迁移清单](SECURITY-MIGRATION.md)安排切换，保留服务器原有 `backend/.env` 和 `data/`。构建时以干净的已审查代码为基础；`backend/` 是 Docker 构建上下文，不要在其中保存 `.env` 的备份、其他密钥或客户数据。
 
 ---
 
@@ -102,7 +101,8 @@ cd /opt && tar xzf classin-ka-agent.tar.gz && ls classin-ka-agent
 
 ```sh
 cd /opt/classin-ka-agent/backend
-cat .env
+umask 077
+touch .env && chmod 600 .env && vi .env  # 保留现有内容，仅在服务器本地编辑
 ```
 
 逐项确认：
@@ -110,6 +110,7 @@ cat .env
 - `WX_APPID=wx8dcf123fb338fc61`
 - `WX_SECRET=` 后面是真实 AppSecret（**不能还是占位符**）
 - `LLM_API_KEY=` 后面是 sk- 开头的 Key
+- `JWT_SECRET=` 必须设置为独立的随机密钥（至少 32 字节），可在服务器本地使用 `openssl rand -hex 32` 生成；不可使用旧默认值或提交到 Git
 - `SEARCH_ENABLED=false`
 - `DAILY_FREE_LIMIT=5`（每人每天免费分析次数，想调多少改多少，0 = 不限制）
 
@@ -151,18 +152,11 @@ curl http://127.0.0.1:8080/api/health
 
 ---
 
-## 第 5 步：域名备案期间的临时联调（可选但推荐）
+## 第 5 步：上线前安全检查
 
-备案要 1–2 周，期间可以先用「IP 直连 + 开发者工具不校验域名」跑通全流程：
+不要开放公网 8080，也不要通过关闭域名/TLS 校验来发送真实登录凭据或客户数据。Docker 模板只绑定宿主机 127.0.0.1；nginx 应安装在同一宿主机。未配置 HTTPS 域名前仅使用服务器本地健康检查，完整联调等待第 6 步完成。
 
-1. 阿里云 ECS 控制台 → 安全组 → 临时添加入方向规则：端口 `8080`，授权对象填**你本机的公网 IP/32**（不要开 0.0.0.0/0）
-2. 修改本机小程序 `miniprogram/utils/config.js`：
-   ```js
-   API_BASE_URL: 'http://ECS公网IP:8080'
-   ```
-3. 微信开发者工具 → 详情 → 本地设置 → 勾选「不校验合法域名…」
-4. 点击「微信一键登录」→ 提交一个客户（如"新东方"）→ 等待分析完成 → 下载两份 Word，全部正常即后端部署完毕
-5. 联调完成后**删除 8080 的临时安全组规则**
+已有部署升级请先阅读 [安全迁移清单](SECURITY-MIGRATION.md)。缺少强 JWT_SECRET 时新版本会拒绝启动；小程序未填入 HTTPS 地址时会拒绝联网。
 
 ---
 
@@ -248,7 +242,7 @@ cd /opt/classin-ka-agent/backend/deploy
 ```
 
 ```sh
-# 代码更新：本机重新打包上传覆盖后，重建容器即可
+# 代码更新：按第 2 步核对代码包、保留配置与数据，并按迁移清单切换后重建
 docker compose up -d --build
 ```
 
